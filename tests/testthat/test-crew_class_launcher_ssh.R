@@ -419,23 +419,66 @@ test_that("a launch onto full nodes starts nothing when no slot frees", {
   controller$launcher$launch_worker(call = "crew::crew_worker()")
   expect_message(
     handle <- controller$launcher$launch_worker(call = "crew::crew_worker()"),
-    "every node at its cap (a=1 b=1); none freed in 0.5 s, so no worker was started",
-    fixed = TRUE
+    "every node at its cap \\(a=1 b=1\\); none freed in [0-9.]+ s, so no worker was started\n?$"
   )
   expect_null(handle)
   expect_length(private$.handles, 2L)
   expect_identical(live_by_host(private, c("a", "b")), c(1L, 1L))
-  ## within seconds_launch of a wait that freed nothing, a request for several workers is
-  ## refused at once, and stops at the first
-  start <- Sys.time()
+  ## a request for several workers stops at the first refused
   out <- collect_messages(
     controller$launcher$launch_workers(call = "crew::crew_worker()", n = 3L)
   )
-  expect_lt(as.numeric(difftime(Sys.time(), start, units = "secs")), 0.5)
   expect_identical(out$value, list(NULL, NULL, NULL))
   expect_length(grep("crew asked for 3 workers; live a=1/1 b=1/1", out$messages, fixed = TRUE), 1L)
-  expect_length(grep("without waiting", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("none freed in", out$messages, fixed = TRUE), 1L)
   expect_length(private$.handles, 2L)
+})
+
+test_that("a request for several workers shares one wait", {
+  skip_on_os("windows")
+  ## with CREW_SSH_TEST_FLAG set, a worker's ssh client exits once that file exists
+  bin <- fake_ssh(paste(
+    'if [ -n "$CREW_SSH_TEST_FLAG" ]; then',
+    'while [ ! -e "$CREW_SSH_TEST_FLAG" ]; do sleep 0.05; done;',
+    "else sleep 60; fi"
+  ))
+  flag <- tempfile("crew_ssh_flag_")
+  path <- Sys.getenv("PATH")
+  Sys.setenv(PATH = paste(bin, path, sep = .Platform$path.sep))
+  controller <- crew_controller_ssh(nodes = c(a = 2L), projdir = "/proj", host = "127.0.0.1")
+  private <- controller$launcher$.__enclos_env__$private
+  private$.seconds_full <- 4
+  on.exit(
+    {
+      for (handle in private$.handles) {
+        try(handle$kill(), silent = TRUE)
+      }
+      try(controller$terminate(), silent = TRUE)
+      Sys.setenv(PATH = path)
+      Sys.unsetenv("CREW_SSH_TEST_FLAG")
+      unlink(c(bin, flag), recursive = TRUE)
+    },
+    add = TRUE
+  )
+  Sys.setenv(CREW_SSH_TEST_FLAG = flag)
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  Sys.unsetenv("CREW_SSH_TEST_FLAG")
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  ## the first worker's slot frees ~1 s into the request; the second worker waits out the
+  ## rest of the request's 4 s, not 4 s of its own
+  system2("sh", c("-c", shQuote(paste("sleep 1; touch", shQuote(flag)))), wait = FALSE)
+  out <- collect_messages(
+    controller$launcher$launch_workers(call = "crew::crew_worker()", n = 2L)
+  )
+  expect_false(is.null(out$value[[1L]]))
+  expect_null(out$value[[2L]])
+  expect_length(grep("a slot freed after", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("this request's wait was used up", out$messages, fixed = TRUE), 1L)
+  ## the shared end is cleared with the request
+  expect_null(private$.ssh_deadline)
+  ## the request message gives the counts before the request
+  expect_match(out$messages[[1L]], "crew.ssh was asked for 0 workers and started 0", fixed = TRUE)
+  expect_identical(c(private$.ssh_asked, private$.ssh_started), c(2L, 1L))
 })
 
 ## the refusal goes through crew's own accounting: crew records the launch, counts it as
@@ -464,12 +507,12 @@ test_that("crew counts a refused launch as failed and asks again", {
     add = TRUE
   )
   controller$start()
-  private$.seconds_full <- 0.2
+  private$.seconds_full <- 0.3
   controller$launcher$launch_worker(call = "crew::crew_worker()")
   status <- c(connections = 0L, cumulative = 0L, awaiting = 1L, executing = 0L)
   out <- collect_messages(controller$launcher$scale(status = status))
   expect_length(grep("crew asked for 1 worker; live a=1/1", out$messages, fixed = TRUE), 1L)
-  expect_length(grep("none freed in 0.2 s", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("none freed in [0-9.]+ s, so no worker was started\n?$", out$messages), 1L)
   expect_identical(utils::tail(controller$launcher$launches$total, 1L), 1L)
   Sys.sleep(1.5)
   out <- collect_messages(controller$launcher$scale(status = status))
@@ -477,6 +520,7 @@ test_that("crew counts a refused launch as failed and asks again", {
   expect_identical(utils::tail(controller$launcher$launches$total, 1L), 2L)
   ## the request message shows crew's counts as it decided: one launch, now failed
   expect_length(grep("launches 1, failed 1", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("so no worker was started", out$messages, fixed = TRUE), 1L)
   expect_length(private$.handles, 1L)
 })
 
@@ -488,12 +532,14 @@ test_that("scale() keeps crew's counts for the launch messages", {
   controller$launcher$scale(status = c(connections = 3L, cumulative = 5L, awaiting = 0L, executing = 0L))
   expect_match(
     private$.counts(),
-    "^crew at [0-9:]{8}: connections 3, cumulative 5, awaiting 0, executing 0; launches 0, failed 0$"
+    paste0(
+      "^crew at [0-9:]{8}: connections 3, cumulative 5, awaiting 0, executing 0; launches 0, ",
+      "failed 0; crew.ssh was asked for 0 workers and started 0$"
+    )
   )
   ## a count missing from crew's status reads NA rather than stopping the launch
   private$.ssh_status <- c(connections = 3L)
   expect_match(private$.counts(), "connections 3, cumulative NA, awaiting NA", fixed = TRUE)
   controller$launcher$terminate()
   expect_null(private$.ssh_status)
-  expect_null(private$.ssh_refused_at)
 })

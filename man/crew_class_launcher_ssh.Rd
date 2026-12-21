@@ -20,19 +20,19 @@ capacity, whether the pool is persistent (\code{seconds_idle = Inf}, the
 or with \code{tasks_max}: a node whose workers finish sooner gets the next launches.
 A replacement requested while every node is still full (its predecessor's
 \code{ssh} client has not yet exited) waits up to 10 seconds for a slot to free.
-If none frees, no worker is started, and \code{crew} asks again when it next scales
-if it still needs a worker. So no node runs more workers than its cap, even
-when \code{crew} asks for more workers than the caps allow. A request for several
-workers stops at the first one refused, and after a wait that freed no slot,
-requests made within \code{seconds_launch} while every node is still full are
-refused without waiting, so the controller does not stall wait after wait.
-Each request from \code{crew} is reported in a message with \code{crew}'s counts
-(connected and cumulative workers, awaiting and executing tasks, launches,
-failed launches), and each one made while every node is full with how it
-ended. A worker whose \code{ssh} client does not exit keeps its slot,
-because its process is still on the node: a client whose connection dropped
-exits once the keepalive gives up, but a remote R process that never exits
-holds the slot until it is stopped.
+If none frees, no worker is started. \code{crew} still counts that worker as
+launching until \code{seconds_launch} has passed (so a slot that frees meanwhile can
+stay empty until then), then as failed, and asks again if it still needs one.
+So no node runs more workers than its cap, even when \code{crew} asks for more
+workers than the caps allow. A request for several workers shares one wait and
+stops at the first worker refused. Each request from \code{crew} is reported in a
+message with \code{crew}'s counts (connected and cumulative workers, awaiting and
+executing tasks, launches, failed launches) and how many workers the launcher
+has been asked for and started in all, and each one made while every node is
+full with how it ended. A worker whose \code{ssh} client does not exit
+keeps its slot, because its process is still on the node: a client whose
+connection dropped exits once the keepalive gives up, but a remote R process
+that never exits holds the slot until it is stopped.
 }
 
 \section{Worker teardown}{
@@ -151,8 +151,8 @@ started).
 \if{html}{\out{<a id="method-crew_class_launcher_ssh-launch_workers"></a>}}
 \if{latex}{\out{\hypertarget{method-crew_class_launcher_ssh-launch_workers}{}}}
 \subsection{\code{crew_class_launcher_ssh$launch_workers()}}{
-  Launch \code{n} workers, stopping at the first one refused
-because every node is at its cap, so a request waits for a slot once.
+  Launch \code{n} workers, sharing one wait for a slot, and
+stopping at the first one refused because every node is at its cap.
   \subsection{Usage}{
     \if{html}{\out{<div class="r">}}
     \preformatted{crew_class_launcher_ssh$launch_workers(call, n)}
