@@ -57,3 +57,16 @@ fake_ssh <- function(script) {
   Sys.chmod(file.path(bin, "ssh"), "0755")
   bin
 }
+
+## run expr, muffling and returning its messages
+collect_messages <- function(expr) {
+  messages <- character(0)
+  value <- withCallingHandlers(
+    expr,
+    message = function(m) {
+      messages <<- c(messages, conditionMessage(m))
+      invokeRestart("muffleMessage")
+    }
+  )
+  list(value = value, messages = messages)
+}

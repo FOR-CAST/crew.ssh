@@ -114,7 +114,20 @@ build_ssh_args <- function(spec, call, r_arguments = NULL, request_tty = FALSE, 
 #' [crew_controller_ssh()] default) or its workers are replaced, as after a crash
 #' or with `tasks_max`: a node whose workers finish sooner gets the next launches.
 #' A replacement requested while every node is still full (its predecessor's
-#' `ssh` client has not yet exited) waits up to 60 seconds for a slot to free.
+#' `ssh` client has not yet exited) waits up to 10 seconds for a slot to free.
+#' If none frees, no worker is started, and `crew` asks again when it next scales
+#' if it still needs a worker. So no node runs more workers than its cap, even
+#' when `crew` asks for more workers than the caps allow. A request for several
+#' workers stops at the first one refused, and after a wait that freed no slot,
+#' requests made within `seconds_launch` while every node is still full are
+#' refused without waiting, so the controller does not stall wait after wait.
+#' Each request from `crew` is reported in a message with `crew`'s counts
+#' (connected and cumulative workers, awaiting and executing tasks, launches,
+#' failed launches), and each one made while every node is full with how it
+#' ended. A worker whose `ssh` client does not exit keeps its slot,
+#' because its process is still on the node: a client whose connection dropped
+#' exits once the keepalive gives up, but a remote R process that never exits
+#' holds the slot until it is stopped.
 #'
 #' @section Worker teardown:
 #' On normal shutdown the worker exits gracefully (the dispatcher closes the
@@ -168,9 +181,14 @@ crew_class_launcher_ssh <- R6Class(
     #' @description Launch one worker as a remote R process over SSH.
     #' @param call Character string with the `crew::crew_worker()` call to run on
     #'   the worker (supplied by `crew`).
-    #' @return A `processx` handle for the local `ssh` client process.
+    #' @return A `processx` handle for the local `ssh` client process, or
+    #'   `NULL` if every node is still at its cap after the wait (no worker is
+    #'   started).
     launch_worker = function(call) {
       host <- private$.pick_node()
+      if (is.null(host)) {
+        return(NULL)
+      }
       spec <- self$nodes[[host]]
       name <- crew::crew_random_name()
       private$.log_prepare()
@@ -201,11 +219,46 @@ crew_class_launcher_ssh <- R6Class(
       )
       private$.retain(handle, host)
     },
+    #' @description Launch `n` workers, stopping at the first one refused
+    #'   because every node is at its cap, so a request waits for a slot once.
+    #' @param call,n As for [crew::crew_class_launcher]'s `launch_workers()`.
+    #' @return A list of `n` handles, `NULL` from the first refused one on.
+    launch_workers = function(call, n) {
+      message(sprintf(
+        "crew.ssh %s: crew asked for %d worker%s; live %s. %s",
+        format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+        n,
+        if (n == 1L) "" else "s",
+        paste0(names(self$caps), "=", private$.live(), "/", self$caps, collapse = " "),
+        private$.counts()
+      ))
+      handles <- vector("list", n)
+      for (i in seq_len(n)) {
+        handle <- self$launch_worker(call)
+        if (is.null(handle)) {
+          break
+        }
+        handles[[i]] <- handle
+      }
+      handles
+    },
+    #' @description Keep `crew`'s counts for the launch messages, then scale
+    #'   as [crew::crew_class_launcher] does.
+    #' @param status,throttle As for [crew::crew_class_launcher]'s `scale()`.
+    #' @return As for [crew::crew_class_launcher]'s `scale()`.
+    scale = function(status, throttle = NULL) {
+      private$.ssh_status <- status
+      private$.ssh_status_time <- Sys.time()
+      super$scale(status = status, throttle = throttle)
+    },
     #' @description Release the `ssh` clients of the launched workers, then
     #'   terminate as [crew::crew_class_launcher] does.
     #' @return `NULL` (invisibly).
     terminate = function() {
       private$.handles <- list()
+      private$.ssh_status <- NULL
+      private$.ssh_status_time <- NULL
+      private$.ssh_refused_at <- NULL
       super$terminate()
     }
   ),
@@ -237,18 +290,76 @@ crew_class_launcher_ssh <- R6Class(
     },
     ## crew asks for a replacement as soon as a worker disconnects, while that worker's ssh
     ## client may still be exiting. With every node then counted full, wait (up to this many
-    ## seconds) for a slot to free, rather than put the replacement on a node at its cap.
-    .seconds_full = 60,
+    ## seconds) for a slot to free. If none frees, start nothing: crew also asked for workers
+    ## while more than the caps' total were connected, one a minute, and starting them anyway
+    ## after a 60-second wait put every node over its cap and stalled the controller each time.
+    .seconds_full = 10,
+    ## when a wait last ended with no slot free; within seconds_launch of it, refuse at once
+    .ssh_refused_at = NULL,
+    ## crew's status at the last scale(), and when, for the launch messages ("ssh" in the
+    ## names so they cannot shadow crew's own private fields, which share this environment)
+    .ssh_status = NULL,
+    .ssh_status_time = NULL,
+    .counts = function() {
+      count <- function(x) {
+        if (x %in% names(private$.ssh_status)) private$.ssh_status[[x]] else NA_integer_
+      }
+      total <- self$launches$total
+      sprintf(
+        "crew%s: connections %s, cumulative %s, awaiting %s, executing %s; launches %s, failed %s",
+        if (is.null(private$.ssh_status_time)) {
+          ""
+        } else {
+          paste0(" at ", format(private$.ssh_status_time, "%H:%M:%S"))
+        },
+        count("connections"),
+        count("cumulative"),
+        count("awaiting"),
+        count("executing"),
+        if (length(total)) total[length(total)] else 0L,
+        if (is.null(self$failed)) NA_integer_ else self$failed
+      )
+    },
     .live = function() {
       private$.prune()
       as.integer(table(factor(names(private$.handles), levels = names(self$caps))))
     },
     .pick_node = function() {
       live <- private$.live()
-      deadline <- Sys.time() + private$.seconds_full
-      while (all(live >= self$caps) && Sys.time() < deadline) {
-        Sys.sleep(0.25)
-        live <- private$.live()
+      if (all(live >= self$caps)) {
+        full <- paste(names(self$caps), live, sep = "=", collapse = " ")
+        start <- Sys.time()
+        refused <- private$.ssh_refused_at
+        recent <- !is.null(refused) &&
+          as.numeric(difftime(start, refused, units = "secs")) < self$seconds_launch
+        if (!recent) {
+          while (all(live >= self$caps) && Sys.time() < start + private$.seconds_full) {
+            Sys.sleep(0.25)
+            live <- private$.live()
+          }
+        }
+        freed <- !all(live >= self$caps)
+        if (!freed && !recent) {
+          private$.ssh_refused_at <- Sys.time()
+        }
+        message(sprintf(
+          "crew.ssh %s: every node at its cap (%s); %s",
+          format(start, "%Y-%m-%d %H:%M:%S"),
+          full,
+          if (freed) {
+            sprintf("a slot freed after %.1f s", as.numeric(difftime(Sys.time(), start, units = "secs")))
+          } else if (recent) {
+            sprintf(
+              "no worker started, without waiting (a wait at %s freed no slot)",
+              format(refused, "%H:%M:%S")
+            )
+          } else {
+            sprintf("none freed in %s s, so no worker was started", private$.seconds_full)
+          }
+        ))
+        if (!freed) {
+          return(NULL)
+        }
       }
       names(self$caps)[weighted_pick(live, self$caps)]
     },

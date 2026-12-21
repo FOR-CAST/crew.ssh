@@ -19,7 +19,20 @@ capacity, whether the pool is persistent (\code{seconds_idle = Inf}, the
 \code{\link[=crew_controller_ssh]{crew_controller_ssh()}} default) or its workers are replaced, as after a crash
 or with \code{tasks_max}: a node whose workers finish sooner gets the next launches.
 A replacement requested while every node is still full (its predecessor's
-\code{ssh} client has not yet exited) waits up to 60 seconds for a slot to free.
+\code{ssh} client has not yet exited) waits up to 10 seconds for a slot to free.
+If none frees, no worker is started, and \code{crew} asks again when it next scales
+if it still needs a worker. So no node runs more workers than its cap, even
+when \code{crew} asks for more workers than the caps allow. A request for several
+workers stops at the first one refused, and after a wait that freed no slot,
+requests made within \code{seconds_launch} while every node is still full are
+refused without waiting, so the controller does not stall wait after wait.
+Each request from \code{crew} is reported in a message with \code{crew}'s counts
+(connected and cumulative workers, awaiting and executing tasks, launches,
+failed launches), and each one made while every node is full with how it
+ended. A worker whose \code{ssh} client does not exit keeps its slot,
+because its process is still on the node: a client whose connection dropped
+exits once the keepalive gives up, but a remote R process that never exits
+holds the slot until it is stopped.
 }
 
 \section{Worker teardown}{
@@ -89,6 +102,8 @@ into its single log file. Set by \code{\link[=crew_controller_ssh]{crew_controll
 \subsection{Public methods}{
   \itemize{
     \item \href{#method-crew_class_launcher_ssh-launch_worker}{\code{crew_class_launcher_ssh$launch_worker()}}
+    \item \href{#method-crew_class_launcher_ssh-launch_workers}{\code{crew_class_launcher_ssh$launch_workers()}}
+    \item \href{#method-crew_class_launcher_ssh-scale}{\code{crew_class_launcher_ssh$scale()}}
     \item \href{#method-crew_class_launcher_ssh-terminate}{\code{crew_class_launcher_ssh$terminate()}}
     \item \href{#method-crew_class_launcher_ssh-clone}{\code{crew_class_launcher_ssh$clone()}}
   }
@@ -99,9 +114,7 @@ into its single log file. Set by \code{\link[=crew_controller_ssh]{crew_controll
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="crashes"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-crashes'><code>crew::crew_class_launcher$crashes()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="initialize"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-initialize'><code>crew::crew_class_launcher$initialize()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="launch"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-launch'><code>crew::crew_class_launcher$launch()</code></a></span></li>
-  <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="launch_workers"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-launch_workers'><code>crew::crew_class_launcher$launch_workers()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="poll"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-poll'><code>crew::crew_class_launcher$poll()</code></a></span></li>
-  <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="scale"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-scale'><code>crew::crew_class_launcher$scale()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="set_name"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-set_name'><code>crew::crew_class_launcher$set_name()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="settings"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-settings'><code>crew::crew_class_launcher$settings()</code></a></span></li>
   <li><span class="pkg-link" data-pkg="crew" data-topic="crew_class_launcher" data-id="start"><a href='../../crew/html/crew_class_launcher.html#method-crew_class_launcher-start'><code>crew::crew_class_launcher$start()</code></a></span></li>
@@ -128,7 +141,55 @@ the worker (supplied by \code{crew}).}
     \if{html}{\out{</div>}}
   }
   \subsection{Returns}{
-    A \code{processx} handle for the local \code{ssh} client process.
+    A \code{processx} handle for the local \code{ssh} client process, or
+\code{NULL} if every node is still at its cap after the wait (no worker is
+started).
+  }
+}
+
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-crew_class_launcher_ssh-launch_workers"></a>}}
+\if{latex}{\out{\hypertarget{method-crew_class_launcher_ssh-launch_workers}{}}}
+\subsection{\code{crew_class_launcher_ssh$launch_workers()}}{
+  Launch \code{n} workers, stopping at the first one refused
+because every node is at its cap, so a request waits for a slot once.
+  \subsection{Usage}{
+    \if{html}{\out{<div class="r">}}
+    \preformatted{crew_class_launcher_ssh$launch_workers(call, n)}
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Arguments}{
+    \if{html}{\out{<div class="arguments">}}
+    \describe{
+      \item{\code{call, n}}{As for \link[crew:crew_class_launcher]{crew::crew_class_launcher}'s \code{launch_workers()}.}
+    }
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Returns}{
+    A list of \code{n} handles, \code{NULL} from the first refused one on.
+  }
+}
+
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-crew_class_launcher_ssh-scale"></a>}}
+\if{latex}{\out{\hypertarget{method-crew_class_launcher_ssh-scale}{}}}
+\subsection{\code{crew_class_launcher_ssh$scale()}}{
+  Keep \code{crew}'s counts for the launch messages, then scale
+as \link[crew:crew_class_launcher]{crew::crew_class_launcher} does.
+  \subsection{Usage}{
+    \if{html}{\out{<div class="r">}}
+    \preformatted{crew_class_launcher_ssh$scale(status, throttle = NULL)}
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Arguments}{
+    \if{html}{\out{<div class="arguments">}}
+    \describe{
+      \item{\code{status, throttle}}{As for \link[crew:crew_class_launcher]{crew::crew_class_launcher}'s \code{scale()}.}
+    }
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Returns}{
+    As for \link[crew:crew_class_launcher]{crew::crew_class_launcher}'s \code{scale()}.
   }
 }
 

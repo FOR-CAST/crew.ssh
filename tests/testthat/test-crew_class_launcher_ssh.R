@@ -382,7 +382,118 @@ test_that("a launch onto full nodes waits for an exiting worker's slot", {
   Sys.setenv(CREW_SSH_TEST_SLEEP = "2")
   controller$launcher$launch_worker(call = "crew::crew_worker()")
   Sys.setenv(CREW_SSH_TEST_SLEEP = "60")
-  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  expect_message(
+    controller$launcher$launch_worker(call = "crew::crew_worker()"),
+    "every node at its cap \\(a=1 b=1\\); a slot freed after"
+  )
   Sys.sleep(0.5)
   expect_identical(live_by_host(private, c("a", "b")), c(1L, 1L))
+})
+
+## crew also asked for workers while more than the caps' total were connected, one a minute.
+## Started anyway after the wait, they put every node over its cap and sat idle.
+test_that("a launch onto full nodes starts nothing when no slot frees", {
+  skip_on_os("windows")
+  bin <- fake_ssh("sleep 60")
+  path <- Sys.getenv("PATH")
+  Sys.setenv(PATH = paste(bin, path, sep = .Platform$path.sep))
+  controller <- crew_controller_ssh(
+    nodes = c(a = 1L, b = 1L),
+    projdir = "/proj",
+    host = "127.0.0.1"
+  )
+  private <- controller$launcher$.__enclos_env__$private
+  private$.seconds_full <- 0.5
+  on.exit(
+    {
+      for (handle in private$.handles) {
+        try(handle$kill(), silent = TRUE)
+      }
+      try(controller$terminate(), silent = TRUE)
+      Sys.setenv(PATH = path)
+      unlink(bin, recursive = TRUE)
+    },
+    add = TRUE
+  )
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  expect_message(
+    handle <- controller$launcher$launch_worker(call = "crew::crew_worker()"),
+    "every node at its cap (a=1 b=1); none freed in 0.5 s, so no worker was started",
+    fixed = TRUE
+  )
+  expect_null(handle)
+  expect_length(private$.handles, 2L)
+  expect_identical(live_by_host(private, c("a", "b")), c(1L, 1L))
+  ## within seconds_launch of a wait that freed nothing, a request for several workers is
+  ## refused at once, and stops at the first
+  start <- Sys.time()
+  out <- collect_messages(
+    controller$launcher$launch_workers(call = "crew::crew_worker()", n = 3L)
+  )
+  expect_lt(as.numeric(difftime(Sys.time(), start, units = "secs")), 0.5)
+  expect_identical(out$value, list(NULL, NULL, NULL))
+  expect_length(grep("crew asked for 3 workers; live a=1/1 b=1/1", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("without waiting", out$messages, fixed = TRUE), 1L)
+  expect_length(private$.handles, 2L)
+})
+
+## the refusal goes through crew's own accounting: crew records the launch, counts it as
+## failed once seconds_launch has passed, and asks again
+test_that("crew counts a refused launch as failed and asks again", {
+  skip_on_os("windows")
+  bin <- fake_ssh("sleep 60")
+  path <- Sys.getenv("PATH")
+  Sys.setenv(PATH = paste(bin, path, sep = .Platform$path.sep))
+  controller <- crew_controller_ssh(
+    nodes = c(a = 1L),
+    projdir = "/proj",
+    host = "127.0.0.1",
+    seconds_launch = 1
+  )
+  private <- controller$launcher$.__enclos_env__$private
+  on.exit(
+    {
+      for (handle in private$.handles) {
+        try(handle$kill(), silent = TRUE)
+      }
+      try(controller$terminate(), silent = TRUE)
+      Sys.setenv(PATH = path)
+      unlink(bin, recursive = TRUE)
+    },
+    add = TRUE
+  )
+  controller$start()
+  private$.seconds_full <- 0.2
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  status <- c(connections = 0L, cumulative = 0L, awaiting = 1L, executing = 0L)
+  out <- collect_messages(controller$launcher$scale(status = status))
+  expect_length(grep("crew asked for 1 worker; live a=1/1", out$messages, fixed = TRUE), 1L)
+  expect_length(grep("none freed in 0.2 s", out$messages, fixed = TRUE), 1L)
+  expect_identical(utils::tail(controller$launcher$launches$total, 1L), 1L)
+  Sys.sleep(1.5)
+  out <- collect_messages(controller$launcher$scale(status = status))
+  expect_identical(controller$launcher$failed, 1L)
+  expect_identical(utils::tail(controller$launcher$launches$total, 1L), 2L)
+  ## the request message shows crew's counts as it decided: one launch, now failed
+  expect_length(grep("launches 1, failed 1", out$messages, fixed = TRUE), 1L)
+  expect_length(private$.handles, 1L)
+})
+
+test_that("scale() keeps crew's counts for the launch messages", {
+  controller <- crew_controller_ssh(nodes = c(a = 1L), projdir = "/proj", host = "127.0.0.1")
+  on.exit(try(controller$terminate(), silent = TRUE), add = TRUE)
+  private <- controller$launcher$.__enclos_env__$private
+  ## no tasks, so scale() launches nothing
+  controller$launcher$scale(status = c(connections = 3L, cumulative = 5L, awaiting = 0L, executing = 0L))
+  expect_match(
+    private$.counts(),
+    "^crew at [0-9:]{8}: connections 3, cumulative 5, awaiting 0, executing 0; launches 0, failed 0$"
+  )
+  ## a count missing from crew's status reads NA rather than stopping the launch
+  private$.ssh_status <- c(connections = 3L)
+  expect_match(private$.counts(), "connections 3, cumulative NA, awaiting NA", fixed = TRUE)
+  controller$launcher$terminate()
+  expect_null(private$.ssh_status)
+  expect_null(private$.ssh_refused_at)
 })
