@@ -36,7 +36,8 @@ crew_controller_ssh(
   garbage_collection = FALSE,
   crashes_max = 5L,
   r_arguments = NULL,
-  options_metrics = crew::crew_options_metrics()
+  options_metrics = crew::crew_options_metrics(),
+  seconds_stagger = 0
 )
 }
 \arguments{
@@ -208,6 +209,16 @@ and configure resource metric logging for workers.
 For resource logging to run,
 the \code{autometric} R package version 0.1.0 or higher
 must be installed.}
+
+\item{seconds_stagger}{A whole number of seconds, \code{0} or more: about how far
+apart the R processes of workers started on the same node start. \code{0} (the
+default) starts them at once. Above \code{0}, each worker's \code{ssh} client starts
+at once and the node waits before starting R, so many workers starting
+together load their packages a few at a time, which eases a shared network
+filesystem. The wait ends without starting R if the \code{ssh} session ends
+first. It counts toward \code{seconds_launch}: with \code{cap} workers starting at
+once on a node, the last waits \code{(cap - 1) * seconds_stagger} seconds, so
+keep that well under \code{seconds_launch} (the controller warns at half).}
 }
 \value{
 A \code{crew} controller object (see \code{\link[crew:crew_controller_local]{crew::crew_controller_local()}}),

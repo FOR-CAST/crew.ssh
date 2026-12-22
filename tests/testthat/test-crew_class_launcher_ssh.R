@@ -34,6 +34,125 @@ test_that("build_ssh_args prepends -tt only when request_tty = TRUE", {
   expect_false("-tt" %in% build_ssh_args(spec, "f()"))
 })
 
+test_that("build_ssh_args waits on the node before R starts when given a delay", {
+  spec <- crew_ssh_node("a", 1L, rscript = "Rscript", projdir = "/p", ssh_options = NULL)
+  expect_identical(
+    build_ssh_args(spec, "f()", delay = 5)[[2]],
+    paste0("cd '/p' && ", stagger_wait(5), " && 'Rscript' -e 'f()'")
+  )
+  expect_match(stagger_wait(5), "^n=5 && while ")
+  expect_identical(build_ssh_args(spec, "f()", delay = 0)[[2]], "cd '/p' && 'Rscript' -e 'f()'")
+  expect_null(stagger_wait(0))
+  ## large delays are written out, not in scientific notation
+  expect_match(stagger_wait(1e5), "^n=100000 ")
+})
+
+test_that("with a slice, the node checks and sets the slice before it waits", {
+  spec <- normalize_nodes(
+    c(a = 1L),
+    rscript = "Rscript",
+    projdir = "/p",
+    ssh_options = NULL,
+    slice = "crew.slice",
+    memory_max = "50%"
+  )$a
+  cmd <- build_ssh_args(spec, "f()", delay = 3)[[2]]
+  at <- function(x) regexpr(x, cmd, fixed = TRUE)[[1]]
+  expect_gt(at("set-property"), 0L)
+  expect_lt(at("set-property"), at("n=3 && while"))
+  expect_lt(at("n=3 && while"), at("systemd-run"))
+})
+
+test_that("the node's wait starts R only if its ssh session is still there", {
+  skip_on_os("windows")
+  done <- tempfile("crew_ssh_done_")
+  on.exit(unlink(done), add = TRUE)
+  ## the waiting shell's parent stands in for the remote sshd
+  cmd <- paste(stagger_wait(2), "&& touch", shQuote(done))
+  inner <- sprintf("sh -c %s &", shQuote(cmd))
+  ## parent stays: R starts after the wait
+  stays <- processx::process$new("sh", c("-c", paste(inner, "sleep 4")))
+  on.exit(stays$kill(), add = TRUE)
+  deadline <- Sys.time() + 6
+  while (!file.exists(done) && Sys.time() < deadline) {
+    Sys.sleep(0.1)
+  }
+  expect_true(file.exists(done))
+  unlink(done)
+  ## parent exits after 0.5 s: the wait ends without starting R
+  processx::run("sh", c("-c", paste(inner, "sleep 0.5")))
+  Sys.sleep(3)
+  expect_false(file.exists(done))
+})
+
+test_that("R starts on a node are at least seconds_stagger apart", {
+  controller <- crew_controller_ssh(
+    nodes = c(a = 3L, b = 1L),
+    projdir = "/proj",
+    host = "127.0.0.1",
+    seconds_stagger = 5
+  )
+  on.exit(try(controller$terminate(), silent = TRUE), add = TRUE)
+  private <- controller$launcher$.__enclos_env__$private
+  ## as launch_worker() does: compute, then record once the worker has started
+  start <- function(host, now) {
+    delay <- private$.stagger_delay(host, now)
+    private$.ssh_next_start[[host]] <- now + delay
+    delay
+  }
+  now <- Sys.time()
+  delays <- c(start("a", now), start("a", now), start("b", now), start("a", now + 0.2))
+  expect_identical(delays, c(0, 5, 0, 10))
+  ## computing alone does not move the schedule (a worker that fails to spawn)
+  expect_identical(private$.stagger_delay("a", now + 0.2), 15)
+  expect_identical(private$.stagger_delay("a", now + 0.2), 15)
+  ## once the node's last start is long past, the next worker starts at once
+  private$.ssh_next_start[["a"]] <- Sys.time() - 60
+  expect_identical(private$.stagger_delay("a"), 0)
+  ## off by default
+  launcher <- controller$launcher
+  launcher$seconds_stagger <- 0
+  expect_identical(private$.stagger_delay("a"), 0)
+  launcher$terminate()
+  expect_length(private$.ssh_next_start, 0L)
+})
+
+test_that("a staggered worker's ssh command waits before R starts", {
+  skip_on_os("windows")
+  argsfile <- tempfile("crew_ssh_args_")
+  bin <- fake_ssh(sprintf('printf "%%s\\n" "$*" >> %s; sleep 60', shQuote(argsfile)))
+  path <- Sys.getenv("PATH")
+  Sys.setenv(PATH = paste(bin, path, sep = .Platform$path.sep))
+  controller <- crew_controller_ssh(
+    nodes = c(a = 2L),
+    projdir = "/proj",
+    host = "127.0.0.1",
+    seconds_stagger = 7
+  )
+  private <- controller$launcher$.__enclos_env__$private
+  on.exit(
+    {
+      for (handle in private$.handles) {
+        try(handle$kill(), silent = TRUE)
+      }
+      try(controller$terminate(), silent = TRUE)
+      Sys.setenv(PATH = path)
+      unlink(c(bin, argsfile), recursive = TRUE)
+    },
+    add = TRUE
+  )
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  controller$launcher$launch_worker(call = "crew::crew_worker()")
+  deadline <- Sys.time() + 5
+  while ((!file.exists(argsfile) || length(readLines(argsfile)) < 2L) && Sys.time() < deadline) {
+    Sys.sleep(0.05)
+  }
+  lines <- readLines(argsfile)
+  expect_length(lines, 2L)
+  expect_length(grep("&& n=[0-9]+ && while ", lines), 1L)
+  expect_length(grep("&& n=(6|7) && while ", lines), 1L)
+})
+
 test_that("build_ssh_args is unchanged without a slice", {
   spec <- normalize_nodes(
     c(host1 = 1L),

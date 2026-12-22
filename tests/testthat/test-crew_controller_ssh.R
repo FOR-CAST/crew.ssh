@@ -11,6 +11,46 @@ test_that("crew_controller_ssh builds a controller and propagates caps", {
   expect_named(controller$launcher$nodes, c("a", "b"))
 })
 
+test_that("seconds_stagger propagates, is checked, and warns when it outlasts seconds_launch", {
+  controller <- crew_controller_ssh(
+    nodes = c(a = 4L),
+    projdir = "/proj",
+    host = "127.0.0.1",
+    seconds_stagger = 5
+  )
+  on.exit(try(controller$terminate(), silent = TRUE), add = TRUE)
+  expect_identical(controller$launcher$seconds_stagger, 5)
+  expect_error(
+    crew_controller_ssh(nodes = c(a = 1L), projdir = "/p", host = "127.0.0.1", seconds_stagger = -1),
+    "seconds_stagger must be one whole number of seconds"
+  )
+  expect_error(
+    crew_controller_ssh(nodes = c(a = 1L), projdir = "/p", host = "127.0.0.1", seconds_stagger = 0.5),
+    "seconds_stagger must be one whole number of seconds"
+  )
+  ## 9 workers on a node, 5 s apart: the last waits 40 s of a 60 s seconds_launch
+  expect_warning(
+    big <- crew_controller_ssh(
+      nodes = c(a = 9L),
+      projdir = "/p",
+      host = "127.0.0.1",
+      seconds_stagger = 5
+    ),
+    "the last of them waits 40 s before R starts"
+  )
+  big$terminate()
+  expect_no_warning(
+    ok <- crew_controller_ssh(
+      nodes = c(a = 9L),
+      projdir = "/p",
+      host = "127.0.0.1",
+      seconds_stagger = 5,
+      seconds_launch = 300
+    )
+  )
+  ok$terminate()
+})
+
 test_that("request_tty propagates to the launcher", {
   controller <- crew_controller_ssh(
     nodes = c(a = 1L),

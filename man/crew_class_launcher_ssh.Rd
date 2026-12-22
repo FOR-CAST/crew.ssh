@@ -33,6 +33,14 @@ full with how it ended. A worker whose \code{ssh} client does not exit
 keeps its slot, because its process is still on the node: a client whose
 connection dropped exits once the keepalive gives up, but a remote R process
 that never exits holds the slot until it is stopped.
+
+With \code{seconds_stagger} above 0 (in \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}), the R processes
+of workers started on the same node start about that many seconds apart: the
+\code{ssh} client starts at once, and the node waits before starting R. This
+spreads out the package loading of many workers that start together, for
+example from a shared network filesystem. The wait counts toward
+\code{seconds_launch}, and it ends without starting R if the \code{ssh} session ends
+first (for example when the controller stops).
 }
 
 \section{Worker teardown}{
@@ -95,6 +103,10 @@ discard worker output. Set by \code{\link[=crew_controller_ssh]{crew_controller_
 
     \item{\code{log_join}}{Logical; if \code{TRUE}, a worker's standard error is merged
 into its single log file. Set by \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}.}
+
+    \item{\code{seconds_stagger}}{Minimum number of seconds between the R starts of
+two workers on the same node; \code{0} starts them at once. Set by
+\code{\link[=crew_controller_ssh]{crew_controller_ssh()}}.}
   }
   \if{html}{\out{</div>}}
 }

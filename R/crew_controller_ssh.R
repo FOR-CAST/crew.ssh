@@ -78,6 +78,15 @@
 #'   inbound port needs to be open on the control node (ideal for firewalled
 #'   networks, and more secure -- the dispatcher binds `127.0.0.1` only). Forces
 #'   `host = "127.0.0.1"` (any supplied `host` is ignored). Default `FALSE`.
+#' @param seconds_stagger A whole number of seconds, `0` or more: about how far
+#'   apart the R processes of workers started on the same node start. `0` (the
+#'   default) starts them at once. Above `0`, each worker's `ssh` client starts
+#'   at once and the node waits before starting R, so many workers starting
+#'   together load their packages a few at a time, which eases a shared network
+#'   filesystem. The wait ends without starting R if the `ssh` session ends
+#'   first. It counts toward `seconds_launch`: with `cap` workers starting at
+#'   once on a node, the last waits `(cap - 1) * seconds_stagger` seconds, so
+#'   keep that well under `seconds_launch` (the controller warns at half).
 #' @param name Character of length 1, name of the controller.
 #' @param host Local (control-node) host name or IP that remote workers dial
 #'   back into. Must be reachable from the worker nodes.
@@ -196,7 +205,8 @@ crew_controller_ssh <- function(
   garbage_collection = FALSE,
   crashes_max = 5L,
   r_arguments = NULL,
-  options_metrics = crew::crew_options_metrics()
+  options_metrics = crew::crew_options_metrics(),
+  seconds_stagger = 0
 ) {
   if (isTRUE(tunnel)) {
     if (!is.null(host) && !host %in% c("127.0.0.1", "localhost")) {
@@ -218,6 +228,30 @@ crew_controller_ssh <- function(
     memory_max = memory_max
   )
   caps <- vapply(nodes, function(n) n$workers, integer(1L))
+  if (
+    !is.numeric(seconds_stagger) ||
+      length(seconds_stagger) != 1L ||
+      !is.finite(seconds_stagger) ||
+      seconds_stagger < 0 ||
+      seconds_stagger %% 1 != 0
+  ) {
+    stop("crew.ssh: seconds_stagger must be one whole number of seconds, 0 or more.", call. = FALSE)
+  }
+  last_wait <- (max(caps) - 1) * seconds_stagger
+  if (
+    seconds_stagger > 0 &&
+      is.numeric(seconds_launch) &&
+      length(seconds_launch) == 1L &&
+      isTRUE(last_wait >= seconds_launch / 2)
+  ) {
+    warning(
+      "crew.ssh: with seconds_stagger = ", seconds_stagger, " and up to ", max(caps),
+      " workers on a node, the last of them waits ", last_wait, " s before R starts; ",
+      "that counts toward seconds_launch (", seconds_launch, " s), so a slow start may be ",
+      "counted as failed. Lower seconds_stagger or raise seconds_launch.",
+      call. = FALSE
+    )
+  }
   client <- crew::crew_client(
     host = host,
     port = port,
@@ -245,6 +279,7 @@ crew_controller_ssh <- function(
   launcher$caps <- caps
   launcher$request_tty <- request_tty
   launcher$tunnel <- tunnel
+  launcher$seconds_stagger <- seconds_stagger
   launcher$log_directory <- log_directory
   launcher$log_join <- log_join
   controller <- crew::crew_controller(

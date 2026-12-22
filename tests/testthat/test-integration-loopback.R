@@ -38,3 +38,37 @@ test_that("a worker runs a task over ssh to localhost", {
   expect_true(dir.exists(logdir))
   expect_gte(length(list.files(logdir)), 1L)
 })
+
+test_that("a staggered worker whose ssh client is killed while it waits never starts R", {
+  skip_on_cran()
+  skip_if_no_local_ssh()
+
+  logdir <- tempfile("crew_ssh_logs_")
+  on.exit(unlink(logdir, recursive = TRUE), add = TRUE)
+  controller <- crew_controller_ssh(
+    nodes = c(localhost = 3L),
+    projdir = tempdir(),
+    host = "127.0.0.1",
+    log_directory = logdir,
+    seconds_stagger = 6
+  )
+  on.exit(try(controller$terminate(), silent = TRUE), add = TRUE)
+  launcher <- controller$launcher
+  ## each worker prints a line once R starts
+  call <- 'cat("R started\\n")'
+  launcher$launch_worker(call)
+  second <- launcher$launch_worker(call)
+  launcher$launch_worker(call)
+  Sys.sleep(2)
+  second$kill()
+  deadline <- Sys.time() + 40
+  started <- function() {
+    sum(grepl("R started", unlist(lapply(list.files(logdir, full.names = TRUE), readLines))))
+  }
+  while (started() < 2L && Sys.time() < deadline) {
+    Sys.sleep(0.5)
+  }
+  ## the first and third start R (about 12 s apart); the second, killed during its wait, never does
+  Sys.sleep(8)
+  expect_identical(started(), 2L)
+})
