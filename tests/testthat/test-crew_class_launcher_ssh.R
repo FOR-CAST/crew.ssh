@@ -85,36 +85,51 @@ test_that("the node's wait starts R only if its ssh session is still there", {
   expect_false(file.exists(done))
 })
 
-test_that("R starts on a node are at least seconds_stagger apart", {
+test_that("R starts on a node are about seconds_stagger apart, counting live workers only", {
+  skip_on_os("windows")
   controller <- crew_controller_ssh(
     nodes = c(a = 3L, b = 1L),
     projdir = "/proj",
     host = "127.0.0.1",
     seconds_stagger = 5
   )
-  on.exit(try(controller$terminate(), silent = TRUE), add = TRUE)
   private <- controller$launcher$.__enclos_env__$private
-  ## as launch_worker() does: compute, then record once the worker has started
+  procs <- list()
+  on.exit(
+    {
+      for (h in procs) try(h$kill(), silent = TRUE)
+      try(controller$terminate(), silent = TRUE)
+    },
+    add = TRUE
+  )
+  ## as launch_worker() does: work out the delay, start a client, book its start
   start <- function(host, now) {
     delay <- private$.stagger_delay(host, now)
-    private$.ssh_next_start[[host]] <- now + delay
+    h <- processx::process$new("sleep", "60")
+    procs[[length(procs) + 1L]] <<- h
+    private$.retain(h, host)
+    private$.ssh_due[[as.character(h$get_pid())]] <- now + delay
     delay
   }
   now <- Sys.time()
   delays <- c(start("a", now), start("a", now), start("b", now), start("a", now + 0.2))
   expect_identical(delays, c(0, 5, 0, 10))
-  ## computing alone does not move the schedule (a worker that fails to spawn)
+  ## working it out alone does not move the schedule (a worker that fails to spawn)
   expect_identical(private$.stagger_delay("a", now + 0.2), 15)
   expect_identical(private$.stagger_delay("a", now + 0.2), 15)
-  ## once the node's last start is long past, the next worker starts at once
-  private$.ssh_next_start[["a"]] <- Sys.time() - 60
-  expect_identical(private$.stagger_delay("a"), 0)
-  ## off by default
+  ## a client that exits frees its booking: only the earlier ones count
+  procs[[4L]]$kill()
+  procs[[4L]]$wait(2000)
+  expect_identical(private$.stagger_delay("a", now + 0.2), 10)
+  expect_length(private$.ssh_due, 3L)
+  ## once the node's bookings are long past, the next worker starts at once
+  expect_identical(private$.stagger_delay("a", now + 60), 0)
+  ## off when seconds_stagger is 0
   launcher <- controller$launcher
   launcher$seconds_stagger <- 0
-  expect_identical(private$.stagger_delay("a"), 0)
+  expect_identical(private$.stagger_delay("a", now), 0)
   launcher$terminate()
-  expect_length(private$.ssh_next_start, 0L)
+  expect_length(private$.ssh_due, 0L)
 })
 
 test_that("a staggered worker's ssh command waits before R starts", {

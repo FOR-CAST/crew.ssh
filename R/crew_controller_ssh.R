@@ -86,7 +86,9 @@
 #'   filesystem. The wait ends without starting R if the `ssh` session ends
 #'   first. It counts toward `seconds_launch`: with `cap` workers starting at
 #'   once on a node, the last waits `(cap - 1) * seconds_stagger` seconds, so
-#'   keep that well under `seconds_launch` (the controller warns at half).
+#'   keep that well under `seconds_launch` (the controller warns at half). The
+#'   wait is a POSIX shell loop, so the remote login shell must be POSIX
+#'   compatible (sh, bash, zsh, ...), as it must for `slice`.
 #' @param name Character of length 1, name of the controller.
 #' @param host Local (control-node) host name or IP that remote workers dial
 #'   back into. Must be reachable from the worker nodes.

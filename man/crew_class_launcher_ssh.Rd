@@ -104,8 +104,8 @@ discard worker output. Set by \code{\link[=crew_controller_ssh]{crew_controller_
     \item{\code{log_join}}{Logical; if \code{TRUE}, a worker's standard error is merged
 into its single log file. Set by \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}.}
 
-    \item{\code{seconds_stagger}}{Minimum number of seconds between the R starts of
-two workers on the same node; \code{0} starts them at once. Set by
+    \item{\code{seconds_stagger}}{About how many seconds apart the R processes of
+workers started on the same node start; \code{0} starts them at once. Set by
 \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}.}
   }
   \if{html}{\out{</div>}}

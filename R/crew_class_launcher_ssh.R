@@ -215,8 +215,8 @@ crew_class_launcher_ssh <- R6Class(
     #' @field log_join Logical; if `TRUE`, a worker's standard error is merged
     #'   into its single log file. Set by [crew_controller_ssh()].
     log_join = TRUE,
-    #' @field seconds_stagger Minimum number of seconds between the R starts of
-    #'   two workers on the same node; `0` starts them at once. Set by
+    #' @field seconds_stagger About how many seconds apart the R processes of
+    #'   workers started on the same node start; `0` starts them at once. Set by
     #'   [crew_controller_ssh()].
     seconds_stagger = 0,
     #' @description Launch one worker as a remote R process over SSH.
@@ -267,9 +267,10 @@ crew_class_launcher_ssh <- R6Class(
         stdout = private$.log_path("stdout", name),
         stderr = private$.log_path("stderr", name)
       )
-      ## only a started worker takes its place in the node's start schedule
-      private$.ssh_next_start[[host]] <- now + delay
       private$.retain(handle, host)
+      ## each started worker books its R start; a client that exits frees its booking
+      private$.ssh_due[[as.character(handle$get_pid())]] <- now + delay
+      handle
     },
     #' @description Launch `n` workers, sharing one wait for a slot, and
     #'   stopping at the first one refused because every node is at its cap.
@@ -315,7 +316,7 @@ crew_class_launcher_ssh <- R6Class(
       private$.handles <- list()
       private$.ssh_status <- NULL
       private$.ssh_status_time <- NULL
-      private$.ssh_next_start <- list()
+      private$.ssh_due <- list()
       super$terminate()
     }
   ),
@@ -329,6 +330,10 @@ crew_class_launcher_ssh <- R6Class(
     .prune = function() {
       alive <- vapply(private$.handles, function(h) h$is_alive(), logical(1L))
       private$.handles <- private$.handles[alive]
+      if (length(private$.ssh_due)) {
+        pids <- as.character(vapply(private$.handles, function(h) h$get_pid(), integer(1L)))
+        private$.ssh_due <- private$.ssh_due[intersect(names(private$.ssh_due), pids)]
+      }
       invisible(NULL)
     },
     .retain = function(handle, host) {
@@ -361,17 +366,26 @@ crew_class_launcher_ssh <- R6Class(
     ## workers asked for and started in all; crew's own launch total is pruned and can restart
     .ssh_asked = 0L,
     .ssh_started = 0L,
-    ## per node, when the R process of the last worker started there is due to start
-    .ssh_next_start = list(),
+    ## when each live worker's R process is due to start, by its ssh client's pid
+    .ssh_due = list(),
     ## whole seconds a worker on `host` launched at `now` waits before R starts, so that R
-    ## starts on a node are about seconds_stagger apart; 0 when staggering is off. No side
-    ## effect: launch_worker() records the start once the ssh client is running.
+    ## starts on a node are about seconds_stagger apart; 0 when staggering is off. Counts
+    ## only the bookings of the node's live workers, so clients that exit at once (a node
+    ## refusing ssh) do not push its schedule out. launch_worker() books the start once the
+    ## ssh client is running.
     .stagger_delay = function(host, now = Sys.time()) {
       stagger <- self$seconds_stagger
-      last <- private$.ssh_next_start[[host]]
-      if (is.null(stagger) || !(stagger > 0) || is.null(last)) {
+      if (is.null(stagger) || !(stagger > 0)) {
         return(0)
       }
+      private$.prune()
+      live <- private$.handles[names(private$.handles) == host]
+      pids <- as.character(vapply(live, function(h) h$get_pid(), integer(1L)))
+      due <- private$.ssh_due[intersect(pids, names(private$.ssh_due))]
+      if (!length(due)) {
+        return(0)
+      }
+      last <- max(do.call(c, unname(due)))
       max(0, ceiling(as.numeric(difftime(last + stagger, now, units = "secs"))))
     },
     .counts = function() {

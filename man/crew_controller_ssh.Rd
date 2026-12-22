@@ -218,7 +218,9 @@ together load their packages a few at a time, which eases a shared network
 filesystem. The wait ends without starting R if the \code{ssh} session ends
 first. It counts toward \code{seconds_launch}: with \code{cap} workers starting at
 once on a node, the last waits \code{(cap - 1) * seconds_stagger} seconds, so
-keep that well under \code{seconds_launch} (the controller warns at half).}
+keep that well under \code{seconds_launch} (the controller warns at half). The
+wait is a POSIX shell loop, so the remote login shell must be POSIX
+compatible (sh, bash, zsh, ...), as it must for \code{slice}.}
 }
 \value{
 A \code{crew} controller object (see \code{\link[crew:crew_controller_local]{crew::crew_controller_local()}}),
