@@ -114,13 +114,13 @@ use (e.g. a separate library for one kind of task), list them in
 `renv/profiles/<profile>/renv.lock` in the node's checkout, so commit and push that
 lockfile. The script stops before contacting any node if one of those lockfiles is
 missing from the project root. If the renv cache is on a shared network
-filesystem, set `crew.ssh.local_library = TRUE`: after restoring, each node copies
-the packages from the cache into its own project library (as `renv::isolate()`
-does, one package at a time), so worker start-ups read them from local disk. The
-first such sync copies the whole library; later ones copy only what the restore
-changed. The library must be inside the project directory, not moved elsewhere
-with `RENV_PATHS_LIBRARY`. The script is non-destructive (reports FAILED rather
-than resetting), reads the R version from `renv.lock` (so an R upgrade is a
+filesystem, set `crew.ssh.local_library = TRUE`: once every node has restored,
+each node copies the packages from the cache into its own project library (as
+`renv::isolate()` does, one package at a time), so worker start-ups read them from
+local disk. The first such sync copies the whole library; later ones copy only what
+the restore changed. The library must be inside the project directory, not moved
+elsewhere with `RENV_PATHS_LIBRARY`. The script is non-destructive (reports FAILED
+rather than resetting), reads the R version from `renv.lock` (so an R upgrade is a
 one-line change), and supports `--dry-run`. Run it from the project root on the
 control node (after pushing, so the nodes can fetch):
 

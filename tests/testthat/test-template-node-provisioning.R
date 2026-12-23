@@ -94,37 +94,48 @@ test_that("a profile without a lockfile stops before any node is contacted", {
   expect_false(any(grepl("preflight", out$lines, fixed = TRUE)))
 })
 
-test_that("with crew.ssh.local_library each library is copied after all restores", {
+test_that("with crew.ssh.local_library each library is copied in a script of its own", {
   out <- run_template_dry_run("landr", profile_locks = "landr", local_library = TRUE)
   expect_identical(out$status, 0L)
   at <- function(pattern) grep(pattern, out$lines)[1L]
   landr_restore <- at("^RENV_PROFILE=landr Rscript-9.9.9 -e 'renv::restore")
-  default_copy <- at("^lib=\\$\\(Rscript-9.9.9 -e")
-  landr_copy <- at("^lib=\\$\\(RENV_PROFILE=landr Rscript-9.9.9 -e")
-  done <- at("^echo '\\[done\\]'")
-  expect_false(anyNA(c(landr_restore, default_copy, landr_copy, done)))
-  expect_true(landr_restore < default_copy && default_copy < landr_copy && landr_copy < done)
+  restore_done <- at("^echo '\\[done\\]'")
+  copy_header <- at("^--- DRY RUN: copy script")
+  copy_cd <- grep("^cd '/srv/project'$", out$lines)[2L]
+  default_copy <- at("^r_out=\\$\\(Rscript-9.9.9 -e")
+  landr_copy <- at("^r_out=\\$\\(RENV_PROFILE=landr Rscript-9.9.9 -e")
+  positions <- c(landr_restore, restore_done, copy_header, copy_cd, default_copy, landr_copy)
+  expect_false(anyNA(positions))
+  expect_false(is.unsorted(positions, strictly = TRUE))
+  expect_identical(out$lines[copy_cd - 1L], "set -e")
   expect_length(grep("cp -RL", out$lines, fixed = TRUE), 2L)
-  expect_true(any(grepl("^Local library: packages are copied", out$lines)))
+  expect_true(any(grepl("^Local library: once every node has restored", out$lines)))
 })
 
 test_that("without crew.ssh.local_library nothing is copied", {
   out <- run_template_dry_run()
   expect_identical(out$status, 0L)
   expect_false(any(grepl("cp -RL", out$lines, fixed = TRUE)))
+  expect_false(any(grepl("copy script", out$lines, fixed = TRUE)))
   out <- run_template_dry_run(local_library = FALSE)
   expect_false(any(grepl("cp -RL", out$lines, fixed = TRUE)))
 })
 
 ## Run the dry run's copy commands for the default library from `root` (the project), with
 ## a fake Rscript that reports `lib` as the library, as renv::paths$library() would.
-run_copy_commands <- function(out, root, lib) {
-  first <- grep("^lib=\\$\\(Rscript-9.9.9 -e", out$lines)[1L]
+## `fake_r` replaces the fake Rscript's commands.
+run_copy_commands <- function(
+  out,
+  root,
+  lib,
+  fake_r = c("echo 'renv noise'", "echo \"CREWSSH_LIB=$CREWSSH_TEST_LIB\"")
+) {
+  first <- grep("^r_out=\\$\\(Rscript-9.9.9 -e", out$lines)[1L]
   last <- grep("packages in \\$lib", out$lines)[1L]
   bin <- file.path(root, "bin")
   dir.create(bin, showWarnings = FALSE)
   fake <- file.path(bin, "Rscript-9.9.9")
-  writeLines(c("#!/bin/sh", "echo 'renv noise'", "echo \"CREWSSH_LIB=$CREWSSH_TEST_LIB\""), fake)
+  writeLines(c("#!/bin/sh", fake_r), fake)
   Sys.chmod(fake, "0755")
   script <- c("set -e", out$lines[first:last])
   processx::run(
@@ -154,8 +165,8 @@ copy_fixture <- function(pkgs = "pkgA") {
 
 test_that("the copy reads the library path that R prints", {
   out <- run_template_dry_run(local_library = TRUE)
-  line <- grep("^lib=\\$\\(Rscript-9.9.9 -e", out$lines, value = TRUE)[1L]
-  code <- sub("^.*-e '(.*)' \\|.*$", "\\1", line)
+  line <- grep("^r_out=\\$\\(Rscript-9.9.9 -e", out$lines, value = TRUE)[1L]
+  code <- sub("^.*-e '(.*)'\\)$", "\\1", line)
   code <- sub("renv::paths$library()", "\"/x/lib\"", code, fixed = TRUE)
   expect_identical(utils::capture.output(eval(parse(text = code))), "CREWSSH_LIB=/x/lib")
 })
@@ -168,7 +179,8 @@ test_that("the copy swaps each linked package for a copy and leaves others alone
   dir.create(file.path(fx$lib, "pkgB"))
   writeLines("B", file.path(fx$lib, "pkgB", "DESCRIPTION"))
   ## left over from an interrupted sync
-  dir.create(file.path(fx$lib, "pkgC.crewssh-copy"))
+  stage <- paste0(fx$lib, ".crewssh-staging")
+  dir.create(file.path(stage, "pkgC"), recursive = TRUE)
   res <- run_copy_commands(out, fx$root, fx$lib)
   expect_identical(res$status, 0L)
   for (pkg in c("pkgA", "pkgC")) {
@@ -177,22 +189,50 @@ test_that("the copy swaps each linked package for a copy and leaves others alone
     expect_true(dir.exists(file.path(fx$cache, pkg)))
   }
   expect_identical(readLines(file.path(fx$lib, "pkgB", "DESCRIPTION")), "B")
-  expect_length(list.files(fx$lib, pattern = "crewssh-copy"), 0L)
+  expect_false(dir.exists(stage))
   expect_match(res$stdout, "3 packages in ", fixed = TRUE)
 })
 
-test_that("a failed copy leaves the package linked and stops the sync", {
+test_that("a link to a missing cache entry is left as it is, with a warning", {
   skip_on_os("windows")
   out <- run_template_dry_run(local_library = TRUE)
   fx <- copy_fixture("pkgA")
   on.exit(unlink(fx$root, recursive = TRUE), add = TRUE)
-  ## a link whose target is gone cannot be copied
+  ## e.g. a package dropped from renv.lock whose cache entry was later removed
   file.symlink(file.path(fx$cache, "gone"), file.path(fx$lib, "pkgD"))
+  res <- run_copy_commands(out, fx$root, fx$lib)
+  expect_identical(res$status, 0L)
+  expect_match(res$stderr, "pkgD links to a missing cache entry", fixed = TRUE)
+  expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgD"))), file.path(fx$cache, "gone"))
+  expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgA"))), "")
+})
+
+test_that("a failed copy leaves the package linked and stops the sync", {
+  skip_on_os("windows")
+  skip_if(identical(Sys.info()[["effective_user"]], "root"), "root reads unreadable files")
+  out <- run_template_dry_run(local_library = TRUE)
+  fx <- copy_fixture("pkgD")
+  on.exit(unlink(fx$root, recursive = TRUE), add = TRUE)
+  ## a file that cannot be read cannot be copied
+  Sys.chmod(file.path(fx$cache, "pkgD", "DESCRIPTION"), "0000")
   res <- run_copy_commands(out, fx$root, fx$lib)
   expect_false(identical(res$status, 0L))
   expect_match(res$stderr, "copying .*pkgD failed")
-  expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgD"))), file.path(fx$cache, "gone"))
-  expect_length(list.files(fx$lib, pattern = "crewssh-copy"), 0L)
+  expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgD"))), file.path(fx$cache, "pkgD"))
+  expect_length(list.files(paste0(fx$lib, ".crewssh-staging")), 0L)
+  expect_length(list.files(fx$lib), 1L)
+})
+
+test_that("an R error stops the copy with R's message", {
+  skip_on_os("windows")
+  out <- run_template_dry_run(local_library = TRUE)
+  fx <- copy_fixture("pkgA")
+  on.exit(unlink(fx$root, recursive = TRUE), add = TRUE)
+  res <- run_copy_commands(out, fx$root, fx$lib, fake_r = c("echo 'Error: boom' >&2", "exit 1"))
+  expect_false(identical(res$status, 0L))
+  expect_match(res$stderr, "Error: boom", fixed = TRUE)
+  expect_no_match(res$stderr, "no project library", fixed = TRUE)
+  expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgA"))), file.path(fx$cache, "pkgA"))
 })
 
 test_that("a library outside the project is not copied into", {
@@ -207,6 +247,123 @@ test_that("a library outside the project is not copied into", {
   expect_false(identical(res$status, 0L))
   expect_match(res$stderr, "outside the project", fixed = TRUE)
   expect_identical(unname(Sys.readlink(file.path(fx$lib, "pkgA"))), file.path(fx$cache, "pkgA"))
+})
+
+## Run the template for real against fake nodes that share one codename, so the first is
+## the warm node and the rest fan out after it; with `prewarmed`, the codename is the
+## control node's, so all restore at once. A fake `ssh` on PATH answers the codename
+## preflight, logs each restore and copy, and fails the steps named in `fail`
+## ("<host>:restore" or "<host>:copy"). `args` are passed to the template.
+run_template_fake_nodes <- function(
+  nodes,
+  fail = character(),
+  local_library = TRUE,
+  prewarmed = FALSE,
+  args = character()
+) {
+  template <- system.file("templates", "sync-nodes.R", package = "crew.ssh")
+  dir <- tempfile("crew-ssh-template-")
+  bin <- file.path(dir, "bin")
+  dir.create(bin, recursive = TRUE)
+  on.exit(unlink(dir, recursive = TRUE), add = TRUE)
+  writeLines(
+    c(
+      "options(",
+      sprintf("  crew.ssh.nodes = c(%s),", paste(sprintf("'%s' = 1L", nodes), collapse = ", ")),
+      "  crew.ssh.projdir = '/srv/project',",
+      "  crew.ssh.branch = 'main',",
+      "  crew.ssh.rscript = 'Rscript-9.9.9',",
+      sprintf("  crew.ssh.local_library = %s", deparse(local_library)),
+      ")"
+    ),
+    file.path(dir, "_hosts.R")
+  )
+  writeLines(
+    c(
+      "#!/bin/sh",
+      "## the host is the argument before the remote command, 'bash -s'",
+      "for a; do [ \"$a\" = bash ] && break; host=$a; done",
+      "script=$(cat)",
+      "case \"$script\" in",
+      "  *lsb_release*)",
+      "    if [ -n \"$CREWSSH_TEST_PREWARMED\" ]; then printf '%s\\n' \"$script\" | sh",
+      "    else echo crewssh-test-codename; fi",
+      "    exit 0 ;;",
+      "  *renv::restore*) step=restore ;;",
+      "  *) step=copy ;;",
+      "esac",
+      "echo \"$step $host\" >> \"$CREWSSH_TEST_LOG\"",
+      "case \" $CREWSSH_TEST_FAIL \" in *\" $host:$step \"*) echo \"$step failed\" >&2; exit 3 ;; esac",
+      "echo \"[$step] ok\""
+    ),
+    file.path(bin, "ssh")
+  )
+  Sys.chmod(file.path(bin, "ssh"), "0755")
+  log <- file.path(dir, "steps.log")
+  file.create(log)
+  res <- processx::run(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", template, args),
+    wd = dir,
+    env = c(
+      "current",
+      PATH = paste(bin, Sys.getenv("PATH"), sep = ":"),
+      CREWSSH_TEST_LOG = log,
+      CREWSSH_TEST_FAIL = paste(fail, collapse = " "),
+      CREWSSH_TEST_PREWARMED = if (prewarmed) "yes" else ""
+    ),
+    error_on_status = FALSE,
+    stderr_to_stdout = TRUE,
+    timeout = 120
+  )
+  lines <- strsplit(res$stdout, "\n", fixed = TRUE)[[1]]
+  summary <- lines[seq(match("===== summary =====", lines) + 1L, length(lines))]
+  summary <- summary[nzchar(summary)]
+  list(
+    status = res$status,
+    steps = readLines(log),
+    summary = stats::setNames(trimws(sub("^\\S+", "", summary)), sub("\\s.*$", "", summary))
+  )
+}
+
+test_that("packages are copied on every node that restored, after all restores", {
+  skip_on_os("windows")
+  out <- run_template_fake_nodes(c("n1", "n2", "n3"), fail = "n2:copy")
+  expect_identical(out$status, 1L)
+  restores <- grep("^restore ", out$steps)
+  copies <- grep("^copy ", out$steps)
+  expect_setequal(out$steps[restores], paste("restore", c("n1", "n2", "n3")))
+  expect_setequal(out$steps[copies], paste("copy", c("n1", "n2", "n3")))
+  expect_true(max(restores) < min(copies))
+  expect_identical(out$summary, c(n1 = "OK", n2 = "FAILED (copy; restore OK)", n3 = "OK"))
+})
+
+test_that("a failed copy on the warm node does not stop its group's restores", {
+  skip_on_os("windows")
+  out <- run_template_fake_nodes(c("n1", "n2", "n3"), fail = "n1:copy")
+  expect_setequal(out$steps[grep("^restore ", out$steps)], paste("restore", c("n1", "n2", "n3")))
+  expect_identical(out$summary, c(n1 = "FAILED (copy; restore OK)", n2 = "OK", n3 = "OK"))
+})
+
+test_that("a node whose restore failed or was skipped is not copied", {
+  skip_on_os("windows")
+  out <- run_template_fake_nodes(c("n1", "n2"), fail = "n1:restore")
+  expect_identical(out$steps, "restore n1")
+  expect_identical(out$summary, c(n1 = "FAILED", n2 = "SKIPPED"))
+  out <- run_template_fake_nodes(c("n1", "n2"), local_library = FALSE)
+  expect_setequal(out$steps, paste("restore", c("n1", "n2")))
+  expect_identical(out$status, 0L)
+  expect_identical(out$summary, c(n1 = "OK", n2 = "OK"))
+})
+
+test_that("pre-warmed nodes, and fan-out under --force, are copied when they restored", {
+  skip_on_os("windows")
+  out <- run_template_fake_nodes(c("n1", "n2"), fail = "n1:restore", prewarmed = TRUE)
+  expect_setequal(out$steps, c("restore n1", "restore n2", "copy n2"))
+  expect_identical(out$summary, c(n1 = "FAILED", n2 = "OK"))
+  out <- run_template_fake_nodes(c("n1", "n2"), fail = "n1:restore", args = "--force")
+  expect_identical(out$steps, c("restore n1", "restore n2", "copy n2"))
+  expect_identical(out$summary, c(n1 = "FAILED", n2 = "OK"))
 })
 
 test_that("a crew.ssh.local_library that is not TRUE or FALSE stops before any node is contacted", {
