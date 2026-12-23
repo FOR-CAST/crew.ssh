@@ -36,15 +36,24 @@ test_that("build_ssh_args prepends -tt only when request_tty = TRUE", {
 
 test_that("build_ssh_args waits on the node before R starts when given a delay", {
   spec <- crew_ssh_node("a", 1L, rscript = "Rscript", projdir = "/p", ssh_options = NULL)
-  expect_identical(
-    build_ssh_args(spec, "f()", delay = 5)[[2]],
-    paste0("cd '/p' && ", stagger_wait(5), " && 'Rscript' -e 'f()'")
-  )
-  expect_match(stagger_wait(5), "^n=5 && while ")
-  expect_identical(build_ssh_args(spec, "f()", delay = 0)[[2]], "cd '/p' && 'Rscript' -e 'f()'")
+  args <- build_ssh_args(spec, "f()", delay = 5)
+  expect_identical(args[1:3], c("-S", "none", "a"))
+  expect_identical(args[[4]], paste0("cd '/p' && ", stagger_wait(5), " && 'Rscript' -e 'f()'"))
+  expect_match(stagger_wait(5), "^\\{ n=5 && while ")
+  expect_identical(build_ssh_args(spec, "f()", delay = 0), c("a", "cd '/p' && 'Rscript' -e 'f()'"))
   expect_null(stagger_wait(0))
   ## large delays are written out, not in scientific notation
-  expect_match(stagger_wait(1e5), "^n=100000 ")
+  expect_match(stagger_wait(1e5), "^\\{ n=100000 ")
+})
+
+test_that("a worker that waits connects without ssh connection sharing", {
+  ## a later -S replaces an earlier one and overrides ControlPath, so `-S none` comes
+  ## after the user's options, right before the host
+  user <- c("-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/cm-%C", "-S", "/tmp/cm", "-M")
+  spec <- crew_ssh_node("a", 1L, rscript = "Rscript", projdir = "/p", ssh_options = user)
+  args <- build_ssh_args(spec, "f()", delay = 5)
+  expect_identical(args[seq_len(length(user) + 3L)], c(user, "-S", "none", "a"))
+  expect_identical(build_ssh_args(spec, "f()")[seq_len(length(user) + 1L)], c(user, "a"))
 })
 
 test_that("with a slice, the node checks and sets the slice before it waits", {
@@ -56,7 +65,7 @@ test_that("with a slice, the node checks and sets the slice before it waits", {
     slice = "crew.slice",
     memory_max = "50%"
   )$a
-  cmd <- build_ssh_args(spec, "f()", delay = 3)[[2]]
+  cmd <- utils::tail(build_ssh_args(spec, "f()", delay = 3), 1L)
   at <- function(x) regexpr(x, cmd, fixed = TRUE)[[1]]
   expect_gt(at("set-property"), 0L)
   expect_lt(at("set-property"), at("n=3 && while"))
@@ -85,10 +94,34 @@ test_that("the node's wait starts R only if its ssh session is still there", {
   expect_false(file.exists(done))
 })
 
+test_that("a wait that cannot check its ssh session says so and does not start R", {
+  skip_on_os("windows")
+  done <- tempfile("crew_ssh_done_")
+  bin <- tempfile("crew_ssh_bin_")
+  dir.create(bin)
+  on.exit(unlink(c(done, bin), recursive = TRUE), add = TRUE)
+  ## a `ps` without -p, as on some minimal systems
+  writeLines(
+    c("#!/bin/sh", "echo 'ps: unrecognized option: p' >&2", "exit 1"),
+    file.path(bin, "ps")
+  )
+  Sys.chmod(file.path(bin, "ps"), "0755")
+  res <- processx::run(
+    "sh",
+    c("-c", paste(stagger_wait(30), "&& touch", shQuote(done))),
+    env = c("current", PATH = paste(bin, Sys.getenv("PATH"), sep = ":")),
+    error_on_status = FALSE,
+    timeout = 10
+  )
+  expect_identical(res$status, 1L)
+  expect_match(res$stderr, "the wait before R starts ended early", fixed = TRUE)
+  expect_false(file.exists(done))
+})
+
 test_that("R starts on a node are about seconds_stagger apart, counting live workers only", {
   skip_on_os("windows")
   controller <- crew_controller_ssh(
-    nodes = c(a = 3L, b = 1L),
+    nodes = c(a = 5L, b = 1L),
     projdir = "/proj",
     host = "127.0.0.1",
     seconds_stagger = 5
@@ -132,6 +165,42 @@ test_that("R starts on a node are about seconds_stagger apart, counting live wor
   expect_length(private$.ssh_due, 0L)
 })
 
+test_that("no wait is longer than (cap - 1) * seconds_stagger", {
+  skip_on_os("windows")
+  controller <- crew_controller_ssh(
+    nodes = c(a = 2L),
+    projdir = "/proj",
+    host = "127.0.0.1",
+    seconds_stagger = 5
+  )
+  private <- controller$launcher$.__enclos_env__$private
+  procs <- list()
+  on.exit(
+    {
+      for (h in procs) {
+        try(h$kill(), silent = TRUE)
+      }
+      try(controller$terminate(), silent = TRUE)
+    },
+    add = TRUE
+  )
+  start <- function(now) {
+    delay <- private$.stagger_delay("a", now)
+    h <- processx::process$new("sleep", "60")
+    procs[[length(procs) + 1L]] <<- h
+    private$.retain(h, "a")
+    private$.ssh_due[[as.character(h$get_pid())]] <- now + delay
+    delay
+  }
+  now <- Sys.time()
+  expect_identical(c(start(now), start(now)), c(0, 5))
+  ## the first exits while the second still waits: its replacement would book 5 s after
+  ## the second, 9 s away
+  procs[[1L]]$kill()
+  procs[[1L]]$wait(2000)
+  expect_identical(private$.stagger_delay("a", now + 1), 5)
+})
+
 test_that("a staggered worker's ssh command waits before R starts", {
   skip_on_os("windows")
   argsfile <- tempfile("crew_ssh_args_")
@@ -164,8 +233,10 @@ test_that("a staggered worker's ssh command waits before R starts", {
   }
   lines <- readLines(argsfile)
   expect_length(lines, 2L)
-  expect_length(grep("&& n=[0-9]+ && while ", lines), 1L)
-  expect_length(grep("&& n=(6|7) && while ", lines), 1L)
+  expect_length(grep("&& \\{ n=[0-9]+ && while ", lines), 1L)
+  expect_length(grep("&& \\{ n=(6|7) && while ", lines), 1L)
+  ## only the worker that waits gets a connection of its own
+  expect_length(grep("-S none ", lines, fixed = TRUE), 1L)
 })
 
 test_that("build_ssh_args is unchanged without a slice", {
@@ -613,6 +684,9 @@ test_that("a request for several workers shares one wait", {
   ## the request message gives the counts before the request
   expect_match(out$messages[[1L]], "crew.ssh was asked for 0 workers and started 0", fixed = TRUE)
   expect_identical(c(private$.ssh_asked, private$.ssh_started), c(2L, 1L))
+  ## counted from the controller's start, as crew counts its launches
+  controller$launcher$terminate()
+  expect_identical(c(private$.ssh_asked, private$.ssh_started), c(0L, 0L))
 })
 
 ## the refusal goes through crew's own accounting: crew records the launch, counts it as

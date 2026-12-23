@@ -87,17 +87,25 @@ remote_command <- function(spec, args, delay = 0) {
 ## wait. It sleeps in 1-second steps while the ssh session that started it ($PPID, the
 ## remote sshd) is alive, and fails if that session ends first, so R is not started for a
 ## controller that has gone (without -tt the remote command gets no SIGHUP). `ps -p`, not
-## `kill -0`, which also fails when the process belongs to another user. POSIX sh.
+## `kill -0`, which also fails when the process belongs to another user. A wait that ends
+## early says why on stderr (the worker log), as when `ps -p` does not work on the node.
+## build_ssh_args() turns off ssh connection sharing for these workers: through a shared
+## connection, $PPID is the master's sshd, which outlives this worker's client. The
+## message reaches a log only while the client runs (log_directory set). POSIX sh.
 stagger_wait <- function(delay) {
   if (!(delay > 0)) {
     return(NULL)
   }
   sprintf(
     paste(
-      "n=%s && while [ \"$n\" -gt 0 ] && ps -p \"$PPID\" >/dev/null 2>&1;",
-      "do sleep 1; n=$((n - 1)); done && [ \"$n\" -eq 0 ]"
+      "{ n=%s && while [ \"$n\" -gt 0 ] && ps -p \"$PPID\" >/dev/null 2>&1;",
+      "do sleep 1; n=$((n - 1)); done && [ \"$n\" -eq 0 ] || { echo %s >&2; exit 1; }; }"
     ),
-    format(delay, scientific = FALSE)
+    format(delay, scientific = FALSE),
+    shQuote(paste(
+      "crew.ssh: the wait before R starts ended early (the ssh session closed, or",
+      "\"ps -p\" does not work on this node); not starting R"
+    ))
   )
 }
 
@@ -111,8 +119,10 @@ stagger_wait <- function(delay) {
 ## receives SIGHUP and dies when the local ssh client is killed. `tunnel` (e.g.
 ## "49152:127.0.0.1:55000") adds a reverse port-forward so the worker dials the
 ## dispatcher back over the ssh connection (no inbound port needed). `delay`
-## (whole seconds) makes the node wait before R starts. Pure +
-## side-effect-free so it is unit-testable. Internal.
+## (whole seconds) makes the node wait before R starts, over a connection of its own:
+## `-S none`, after `ssh_options` and so after any -S, -M or ControlPath there (a later
+## -S replaces an earlier one, and it overrides ControlPath), turns connection sharing
+## off; see stagger_wait(). Pure + side-effect-free so it is unit-testable. Internal.
 build_ssh_args <- function(
   spec,
   call,
@@ -124,7 +134,8 @@ build_ssh_args <- function(
   remote <- remote_command(spec, c(r_arguments, "-e", shQuote(call)), delay = delay)
   tty <- if (isTRUE(request_tty)) "-tt"
   forward <- if (!is.null(tunnel)) c("-R", tunnel, "-o", "ExitOnForwardFailure=yes")
-  c(tty, forward, spec$ssh_options, spec$host, remote)
+  own <- if (delay > 0) c("-S", "none")
+  c(tty, forward, spec$ssh_options, own, spec$host, remote)
 }
 
 #' SSH launcher class
@@ -152,8 +163,8 @@ build_ssh_args <- function(
 #' stops at the first worker refused. Each request from `crew` is reported in a
 #' message with `crew`'s counts (connected and cumulative workers, awaiting and
 #' executing tasks, launches, failed launches) and how many workers the launcher
-#' has been asked for and started in all, and each one made while every node is
-#' full with how it ended. A worker whose `ssh` client does not exit
+#' has been asked for and started since the controller started, and each one
+#' made while every node is full with how it ended. A worker whose `ssh` client does not exit
 #' keeps its slot, because its process is still on the node: a client whose
 #' connection dropped exits once the keepalive gives up, but a remote R process
 #' that never exits holds the slot until it is stopped.
@@ -163,8 +174,14 @@ build_ssh_args <- function(
 #' `ssh` client starts at once, and the node waits before starting R. This
 #' spreads out the package loading of many workers that start together, for
 #' example from a shared network filesystem. The wait counts toward
-#' `seconds_launch`, and it ends without starting R if the `ssh` session ends
-#' first (for example when the controller stops).
+#' `seconds_launch` and is at most `(cap - 1) * seconds_stagger`, so a
+#' replacement for a worker that exits early may start closer to the others.
+#' It ends without starting R if the `ssh` session ends first (for example when
+#' the controller stops); a wait that cannot check its session (`ps -p` fails
+#' on the node) says so on the worker's standard error. Workers that wait make
+#' an `ssh` connection of their own (connection sharing off), so that the
+#' session they check is theirs; where logging in needs connection sharing,
+#' keep `seconds_stagger = 0`.
 #'
 #' @section Worker teardown:
 #' On normal shutdown the worker exits gracefully (the dispatcher closes the
@@ -317,6 +334,8 @@ crew_class_launcher_ssh <- R6Class(
       private$.ssh_status <- NULL
       private$.ssh_status_time <- NULL
       private$.ssh_due <- list()
+      private$.ssh_asked <- 0L
+      private$.ssh_started <- 0L
       super$terminate()
     }
   ),
@@ -363,7 +382,8 @@ crew_class_launcher_ssh <- R6Class(
     ## names so they cannot shadow crew's own private fields, which share this environment)
     .ssh_status = NULL,
     .ssh_status_time = NULL,
-    ## workers asked for and started in all; crew's own launch total is pruned and can restart
+    ## workers asked for and started since the controller started (reset by terminate(), as
+    ## crew's start() resets its own counts); crew's launch total is pruned and can restart
     .ssh_asked = 0L,
     .ssh_started = 0L,
     ## when each live worker's R process is due to start, by its ssh client's pid
@@ -372,7 +392,10 @@ crew_class_launcher_ssh <- R6Class(
     ## starts on a node are about seconds_stagger apart; 0 when staggering is off. Counts
     ## only the bookings of the node's live workers, so clients that exit at once (a node
     ## refusing ssh) do not push its schedule out. launch_worker() books the start once the
-    ## ssh client is running.
+    ## ssh client is running. At most (cap - 1) * seconds_stagger, the longest wait of a
+    ## node's first round of workers, which crew_controller_ssh() checks against
+    ## seconds_launch: a replacement for a worker that exits while later ones still wait
+    ## would otherwise wait past it, and each such replacement further.
     .stagger_delay = function(host, now = Sys.time()) {
       stagger <- self$seconds_stagger
       if (is.null(stagger) || !(stagger > 0)) {
@@ -386,7 +409,8 @@ crew_class_launcher_ssh <- R6Class(
         return(0)
       }
       last <- max(do.call(c, unname(due)))
-      max(0, ceiling(as.numeric(difftime(last + stagger, now, units = "secs"))))
+      delay <- ceiling(as.numeric(difftime(last + stagger, now, units = "secs")))
+      max(0, min(delay, max(0L, self$caps[[host]] - 1L) * stagger))
     },
     .counts = function() {
       count <- function(x) {

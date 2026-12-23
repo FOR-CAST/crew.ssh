@@ -28,8 +28,8 @@ workers than the caps allow. A request for several workers shares one wait and
 stops at the first worker refused. Each request from \code{crew} is reported in a
 message with \code{crew}'s counts (connected and cumulative workers, awaiting and
 executing tasks, launches, failed launches) and how many workers the launcher
-has been asked for and started in all, and each one made while every node is
-full with how it ended. A worker whose \code{ssh} client does not exit
+has been asked for and started since the controller started, and each one
+made while every node is full with how it ended. A worker whose \code{ssh} client does not exit
 keeps its slot, because its process is still on the node: a client whose
 connection dropped exits once the keepalive gives up, but a remote R process
 that never exits holds the slot until it is stopped.
@@ -39,8 +39,14 @@ of workers started on the same node start about that many seconds apart: the
 \code{ssh} client starts at once, and the node waits before starting R. This
 spreads out the package loading of many workers that start together, for
 example from a shared network filesystem. The wait counts toward
-\code{seconds_launch}, and it ends without starting R if the \code{ssh} session ends
-first (for example when the controller stops).
+\code{seconds_launch} and is at most \code{(cap - 1) * seconds_stagger}, so a
+replacement for a worker that exits early may start closer to the others.
+It ends without starting R if the \code{ssh} session ends first (for example when
+the controller stops); a wait that cannot check its session (\code{ps -p} fails
+on the node) says so on the worker's standard error. Workers that wait make
+an \code{ssh} connection of their own (connection sharing off), so that the
+session they check is theirs; where logging in needs connection sharing,
+keep \code{seconds_stagger = 0}.
 }
 
 \section{Worker teardown}{

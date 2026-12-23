@@ -216,11 +216,18 @@ default) starts them at once. Above \code{0}, each worker's \code{ssh} client st
 at once and the node waits before starting R, so many workers starting
 together load their packages a few at a time, which eases a shared network
 filesystem. The wait ends without starting R if the \code{ssh} session ends
-first. It counts toward \code{seconds_launch}: with \code{cap} workers starting at
-once on a node, the last waits \code{(cap - 1) * seconds_stagger} seconds, so
-keep that well under \code{seconds_launch} (the controller warns at half). The
-wait is a POSIX shell loop, so the remote login shell must be POSIX
-compatible (sh, bash, zsh, ...), as it must for \code{slice}.}
+first, and says why on the worker's standard error if it cannot check the
+session (\code{ps -p} fails on the node). Workers that wait each make an \code{ssh}
+connection of their own (connection sharing, \code{ControlMaster}, off), so
+where logging in needs connection sharing (for example two-factor
+authentication), keep \code{seconds_stagger = 0}. The wait counts toward
+\code{seconds_launch}: with \code{cap} workers starting at once on a node, the last
+waits \code{(cap - 1) * seconds_stagger} seconds, and no wait is longer (so a
+replacement for a worker that exits early may start closer to the
+others); keep that well under \code{seconds_launch} (the controller warns at
+half). The wait is a POSIX shell loop, so the
+remote login shell must be POSIX compatible (sh, bash, zsh, ...), as it
+must for \code{slice}.}
 }
 \value{
 A \code{crew} controller object (see \code{\link[crew:crew_controller_local]{crew::crew_controller_local()}}),
