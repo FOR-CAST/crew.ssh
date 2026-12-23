@@ -223,6 +223,24 @@ test_that("a failed copy leaves the package linked and stops the sync", {
   expect_length(list.files(fx$lib), 1L)
 })
 
+test_that("a copy that cannot be moved in says the package is missing and where its copy is", {
+  skip_on_os("windows")
+  out <- run_template_dry_run(local_library = TRUE)
+  fx <- copy_fixture("pkgA")
+  on.exit(unlink(fx$root, recursive = TRUE), add = TRUE)
+  ## a final rename that fails, after the link is removed
+  dir.create(file.path(fx$root, "bin"))
+  writeLines(c("#!/bin/sh", "exit 1"), file.path(fx$root, "bin", "mv"))
+  Sys.chmod(file.path(fx$root, "bin", "mv"), "0755")
+  res <- run_copy_commands(out, fx$root, fx$lib)
+  stage <- paste0(fx$lib, ".crewssh-staging")
+  expect_false(identical(res$status, 0L))
+  expect_match(res$stderr, "pkgA is missing", fixed = TRUE)
+  expect_match(res$stderr, file.path(stage, "pkgA"), fixed = TRUE)
+  expect_false(file.exists(file.path(fx$lib, "pkgA")))
+  expect_identical(readLines(file.path(stage, "pkgA", "DESCRIPTION")), "pkgA")
+})
+
 test_that("an R error stops the copy with R's message", {
   skip_on_os("windows")
   out <- run_template_dry_run(local_library = TRUE)
