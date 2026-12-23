@@ -310,14 +310,20 @@ run_template_fake_nodes <- function(
       PATH = paste(bin, Sys.getenv("PATH"), sep = ":"),
       CREWSSH_TEST_LOG = log,
       CREWSSH_TEST_FAIL = paste(fail, collapse = " "),
-      CREWSSH_TEST_PREWARMED = if (prewarmed) "yes" else ""
+      CREWSSH_TEST_PREWARMED = if (prewarmed) "yes" else "",
+      ## R CMD check limits mclapply() to 2 cores; the template forks one per node
+      `_R_CHECK_LIMIT_CORES_` = "false"
     ),
     error_on_status = FALSE,
     stderr_to_stdout = TRUE,
     timeout = 120
   )
   lines <- strsplit(res$stdout, "\n", fixed = TRUE)[[1]]
-  summary <- lines[seq(match("===== summary =====", lines) + 1L, length(lines))]
+  at <- match("===== summary =====", lines)
+  if (is.na(at)) {
+    stop("the template printed no summary:\n", res$stdout, call. = FALSE)
+  }
+  summary <- lines[seq(at + 1L, length(lines))]
   summary <- summary[nzchar(summary)]
   list(
     status = res$status,
