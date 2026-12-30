@@ -173,7 +173,7 @@ Experimental. Expect breaking changes. Per-node caps hold when workers are
 replaced, after a crash or with `tasks_max`: each launch goes to the node with
 the lowest share of live workers (since 0.0.8). A launch onto full nodes
 waits up to 10 seconds for an exiting worker's slot and starts nothing if none
-frees (since 0.0.10.9001; from 0.0.9 it waited 60 seconds and then went over
+frees (since 0.0.11; from 0.0.9 it waited 60 seconds and then went over
 the cap).
 
 ## License
